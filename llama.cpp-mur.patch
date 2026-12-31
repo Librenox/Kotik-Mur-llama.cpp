@@ -1,0 +1,1621 @@
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1786,6 +1786,25 @@
+             ggml_opt_epoch_callback   callback_train,
+             ggml_opt_epoch_callback   callback_eval);
+ 
++    // MoE Brain MRI & live surgical expert masking (opt-in via LLAMA_MOE_MRI=1)
++    enum llama_moe_mri_mask_mode {
++        LLAMA_MOE_MRI_MASK_NONE    = 0,
++        LLAMA_MOE_MRI_MASK_REROUTE = 1,
++        LLAMA_MOE_MRI_MASK_ZERO    = 2,
++        LLAMA_MOE_MRI_MASK_BOOST   = 3,
++        LLAMA_MOE_MRI_MASK_CUSTOM  = 4,
++    };
++
++    LLAMA_API bool   llama_moe_mri_enabled(void);
++    LLAMA_API void   llama_moe_mri_reset(void);
++    LLAMA_API void   llama_moe_mri_mask_clear(void);
++    LLAMA_API void   llama_moe_mri_mask_begin(int32_t mode, const char * label);
++    LLAMA_API void   llama_moe_mri_mask_set_bias(int32_t layer, int32_t expert, float bias);
++    LLAMA_API void   llama_moe_mri_mask_set_zero(int32_t layer, int32_t expert, bool zeroed);
++    LLAMA_API void   llama_moe_mri_mask_commit(void);
++    LLAMA_API char * llama_moe_mri_get_stats_json(int32_t max_frames, uint64_t since_seq, bool include_matrix);
++    LLAMA_API void   llama_moe_mri_free_str(char * s);
++
+ #ifdef __cplusplus
+ }
+ #endif
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -28,6 +28,7 @@
+     llama-kv-cache-msa.cpp
+     llama-kv-cache-dsv4.cpp
+     llama-memory.cpp
++    llama-moe-mri.cpp
+     llama-moe-cache.cpp
+     llama-memory-hybrid.cpp
+     llama-memory-hybrid-iswa.cpp
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -192,6 +192,7 @@
+     { LLM_ARCH_INKLING2,         "inkling2"         },
+     { LLM_ARCH_INKLING2_LOOP,    "inkling2_loop"    },
+     { LLM_ARCH_DOMYN_EDGE,       "domynedge"        },
++    { LLM_ARCH_MUR,              "mur"              },
+     { LLM_ARCH_UNKNOWN,          "(unknown)"        },
+ };
+ 
+@@ -539,6 +540,14 @@
+     { LLM_KV_PRISM_HADAMARD_WEIGHT_NAMES,         "prism.hadamard.weight_names"         },
+     { LLM_KV_PRISM_HADAMARD_INVERSE_WEIGHT_NAMES, "prism.hadamard.inverse_weight_names" },
+     { LLM_KV_PRISM_HADAMARD_GDN_V_GROUPED,        "prism.hadamard.gdn_v_grouped"        },
++
++    { LLM_KV_MUR_LA_HEAD_COUNT,  "%s.linear_attention.head_count"  },
++    { LLM_KV_MUR_LA_HEAD_DIM,    "%s.linear_attention.head_dim"    },
++    { LLM_KV_MUR_LA_CONV_KERNEL, "%s.linear_attention.conv_kernel" },
++    { LLM_KV_MUR_PLE_MAX_N,      "%s.ngram_ple.max_n"              },
++    { LLM_KV_MUR_PLE_HEADS,      "%s.ngram_ple.heads"              },
++    { LLM_KV_MUR_PLE_BUCKETS,    "%s.ngram_ple.buckets"            },
++    { LLM_KV_MUR_PLE_DIM,        "%s.ngram_ple.dim"                },
+ 
+     // deprecated
+     { LLM_KV_TOKENIZER_PREFIX_ID, "tokenizer.ggml.prefix_token_id" },
+@@ -945,6 +954,8 @@
+     { LLM_TENSOR_DFLASH_ATTN_K_CTX,                      "blk.%d.attn_k_ctx" },
+     { LLM_TENSOR_DFLASH_ATTN_V_CTX,                      "blk.%d.attn_v_ctx" },
+     { LLM_TENSOR_DFLASH_ATTN_K_CTX_NORM,                 "blk.%d.attn_k_ctx_norm" },
++    { LLM_TENSOR_NGRAM_PLE_TABLE,                        "ngram_ple.table" },
++    { LLM_TENSOR_NGRAM_PLE_PROJ,                         "ngram_ple.proj" },
+     { LLM_TENSOR_LILICORR_TOKEN_PROJ,                    "lilicorr.token_proj" },
+     { LLM_TENSOR_LILICORR_PASS_HIDDEN_PROJ,              "lilicorr.pass_hidden_proj" },
+     { LLM_TENSOR_LILICORR_SLOT_EMBD,                     "lilicorr.slot_embedding" },
+@@ -1375,6 +1386,8 @@
+     {LLM_TENSOR_ENGRAM_LOOKUP_NORM,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_ENGRAM_PRE_GAMMA,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_ENGRAM_HC_SCALE,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ADD}},
++    {LLM_TENSOR_NGRAM_PLE_TABLE,            {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
++    {LLM_TENSOR_NGRAM_PLE_PROJ,             {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_DFLASH_ATTN_CONV_BASE,      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_DFLASH_ATTN_CONV_PROJ,      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_DFLASH_FFN_CONV_BASE,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+@@ -1522,6 +1535,7 @@
+         case LLM_ARCH_ZONOS3:
+         case LLM_ARCH_INKLING2:
+         case LLM_ARCH_INKLING2_LOOP:
++        case LLM_ARCH_MUR:
+             return true;
+         default:
+             return false;
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -196,6 +196,7 @@
+     LLM_ARCH_INKLING2,
+     LLM_ARCH_INKLING2_LOOP,
+     LLM_ARCH_DOMYN_EDGE,
++    LLM_ARCH_MUR,
+     LLM_ARCH_UNKNOWN,
+ };
+ 
+@@ -547,6 +548,13 @@
+     LLM_KV_DENSE_2_FEAT_OUT,
+     LLM_KV_DENSE_3_FEAT_IN,
+     LLM_KV_DENSE_3_FEAT_OUT,
++    LLM_KV_MUR_LA_HEAD_COUNT,
++    LLM_KV_MUR_LA_HEAD_DIM,
++    LLM_KV_MUR_LA_CONV_KERNEL,
++    LLM_KV_MUR_PLE_MAX_N,
++    LLM_KV_MUR_PLE_HEADS,
++    LLM_KV_MUR_PLE_BUCKETS,
++    LLM_KV_MUR_PLE_DIM,
+ };
+ 
+ enum llm_tensor {
+@@ -974,6 +982,8 @@
+     LLM_TENSOR_ATTN_V_GATE,
+     LLM_TENSOR_ATTN_V_EXPS,
+     LLM_TENSOR_OUTPUT_LEXICAL, // Clef: Maps to the same tensor as LLM_TENSOR_OUTPUT but uses GET_ROWS operation
++    LLM_TENSOR_NGRAM_PLE_TABLE,
++    LLM_TENSOR_NGRAM_PLE_PROJ,
+ };
+ 
+ 
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -10,6 +10,7 @@
+ #include "llama-memory.h"
+ #include "llama-mmap.h"
+ #include "llama-model.h"
++#include "llama-moe-mri.h"
+ #include "llama-moe-cache.h"
+ #include "llama-ext.h"
+ #include "llama-sampler.h"
+@@ -239,6 +240,12 @@
+     cparams.cb_eval           = params.cb_eval;
+     cparams.cb_eval_user_data = params.cb_eval_user_data;
+ 
++
++    if (cparams.cb_eval == nullptr && llama_moe_mri_enabled() && hparams.n_expert > 0) {
++        llama_moe_mri_init_model(hparams.n_layer(), hparams.n_expert, hparams.n_expert_used_max());
++        cparams.cb_eval           = llama_moe_mri_get_eval_cb();
++        cparams.cb_eval_user_data = nullptr;
++    }
+     cparams.ctx_other = nullptr;
+ 
+     // TODO: more generic
+--- a/src/llama-hparams.cpp
++++ b/src/llama-hparams.cpp
+@@ -224,6 +224,11 @@
+     if (n_cca_qk != 0) {
+         // for ZAYA1 CCA layers: depthwise + grouped conv, each with d_conv - 1 columns of history
+         return 2 * (ssm_d_conv - 1) * n_cca_qk;
++    }
++
++    if (mur_la_conv_kernel != 0) {
++        // kotik mur: conv history of [q|k|v] for the GLA layers
++        return (mur_la_conv_kernel - 1) * 3 * n_embd;
+     }
+ 
+     if (n_embd_head_kda != 0) {
+@@ -249,6 +254,11 @@
+         return n_embd * wkv_head_size;
+     }
+ 
++    if (mur_la_head_dim != 0) {
++        // kotik mur: GLA state [head_dim, head_dim, n_head]
++        return n_embd * mur_la_head_dim;
++    }
++
+     if (n_cca_qk != 0) {
+         // for ZAYA CCA layers: the delayed value of the previous token
+         return n_embd_v_gqa() / 2;
+--- a/src/llama-hparams.h
++++ b/src/llama-hparams.h
+@@ -275,6 +275,15 @@
+     float f_residual_scale  = 0.0f;
+     float f_embedding_scale = 0.0f;
+     float f_attention_scale = 0.0f;
++
++    // kotik mur: linear attention (GLA) and n-gram PLE
++    uint32_t mur_la_heads       = 0;
++    uint32_t mur_la_head_dim    = 0;
++    uint32_t mur_la_conv_kernel = 0;
++    uint32_t mur_ple_max_n      = 0;
++    uint32_t mur_ple_heads      = 0;
++    uint32_t mur_ple_buckets    = 0;
++    uint32_t mur_ple_dim        = 0;
+ 
+     // grok-2
+     float    f_attn_out_scale = 0.0f;
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -383,6 +383,8 @@
+             return new llama_model_pangu_embed(params);
+         case LLM_ARCH_QWEN3NEXT:
+             return new llama_model_qwen3next(params);
++        case LLM_ARCH_MUR:
++            return new llama_model_mur(params);
+         case LLM_ARCH_QWEN35:
+             return new llama_model_qwen35(params);
+         case LLM_ARCH_QWEN35MOE:
+@@ -3958,7 +3960,7 @@
+                             return hparams.is_recr(il) && hparams.n_ff(il) == 0;
+                         };
+                     } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01 ||
+-                               arch == LLM_ARCH_ZONOS3) {
++                               arch == LLM_ARCH_ZONOS3 || arch == LLM_ARCH_MUR) {
+                         filter_attn = [&](uint32_t il) {
+                             return il < hparams.n_layer() && !hparams.is_recr(il);
+                         };
+@@ -4512,6 +4514,9 @@
+         case LLM_ARCH_HUNYUAN_VL:
+             return model->hparams.use_mrope() ? LLAMA_ROPE_TYPE_MROPE : LLAMA_ROPE_TYPE_NEOX;
+ 
++        case LLM_ARCH_MUR:
++            return LLAMA_ROPE_TYPE_NORM;
++
+         // all model arches should be listed explicitly here
+         case LLM_ARCH_UNKNOWN:
+             GGML_ABORT("unknown architecture");
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -459,6 +459,8 @@
+     // mamba bias
+     struct ggml_tensor * ssm_conv1d_b = nullptr;
+     struct ggml_tensor * ssm_dt_b     = nullptr;
++    // kotik mur
++    struct ggml_tensor * attn_gate_b  = nullptr;
+ 
+     // qwen3next
+     struct ggml_tensor * ssm_beta_alpha = nullptr;
+@@ -851,6 +853,9 @@
+     std::vector<uint64_t> engram_multipliers;
+ 
+     struct ggml_tensor * tok_embd   = nullptr;
++    // kotik mur n-gram PLE
++    struct ggml_tensor * ngram_ple_table = nullptr;
++    struct ggml_tensor * ngram_ple_proj  = nullptr;
+     struct ggml_tensor * type_embd  = nullptr;
+     struct ggml_tensor * pos_embd   = nullptr;
+     struct ggml_tensor * tok_norm   = nullptr;
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -4381,7 +4381,7 @@
+         return res;
+     }
+     void pin_self(int ith) {
+-#ifdef __linux__
++#if defined(__linux__) && !defined(__ANDROID__)
+         if (ith < (int) pin_cpus.size()) {
+             cpu_set_t set;
+             CPU_ZERO(&set);
+@@ -4873,7 +4873,7 @@
+     void db_loop() {
+         // LLAMA_MOE_DB_PIN=<cpu> (diagnostic): the doorbell thread on one CPU (e.g. an E-core beside the P-core pool);
+         // LLAMA_MOE_DB_SPIN=1: it never yields or sleeps (busy-waits the whole time)
+-#ifdef __linux__
++#if defined(__linux__) && !defined(__ANDROID__)
+         if (const char * pc = getenv("LLAMA_MOE_DB_PIN")) {
+             cpu_set_t set;
+             CPU_ZERO(&set);
+--- /dev/null
++++ b/src/llama-moe-mri.cpp
+@@ -0,0 +1,932 @@
++#include "llama-moe-mri.h"
++
++#include "ggml.h"
++#include "llama-impl.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <vector>
++
++namespace {
++
++constexpr uint32_t MRI_MAX_LAYERS  = 256;
++constexpr uint32_t MRI_MAX_EXPERTS = 1024;
++constexpr uint32_t MRI_MAX_TOPK    = 32;
++constexpr uint32_t MRI_RING_SIZE   = 512;
++
++enum mri_weight_hook : int32_t {
++    MRI_WHOOK_AUTO    = 0,
++    MRI_WHOOK_RAW     = 1, // ffn_moe_weights-
++    MRI_WHOOK_SOFTMAX = 2, // ffn_moe_weights_softmax-
++    MRI_WHOOK_NORM    = 3, // ffn_moe_weights_norm-
++};
++
++struct mri_decode_frame {
++    uint64_t              seq = 0;
++    std::vector<uint16_t> experts;   // [n_layers * top_k]
++    std::vector<uint8_t>  weights_q; // [n_layers * top_k]
++};
++
++struct mri_state {
++    std::mutex mtx;
++
++    // Model geometry (set from hparams when context initializes)
++    bool     initialized = false;
++    uint32_t n_layers    = 40;
++    uint32_t n_experts   = 256;
++    uint32_t top_k       = 8;
++
++    // Telemetry counters
++    uint64_t total_tokens         = 0;
++    uint64_t prefill_tokens       = 0;
++    uint64_t decode_tokens        = 0;
++    uint64_t masked_interventions = 0;
++
++    // Flat [n_layers * n_experts] telemetry buffers
++    std::vector<uint64_t> hits;
++    std::vector<double>   weight_sum;
++    std::vector<uint64_t> decode_hits;
++    std::vector<uint64_t> prefill_hits;
++    std::vector<uint8_t>  layer_seen; // [n_layers] 1 if MoE layer observed
++
++    // Forward-pass tracking (works for dense leading layers like DeepSeek-V3 and alternating MoE like Llama 4)
++    int32_t  last_committed_layer = -1;
++    int32_t  max_moe_layer_seen   = -1;
++    uint64_t completed_passes     = 0;
++
++    // Ring buffer of live decode token frames (each frame = [n_layers * top_k])
++    std::vector<mri_decode_frame> ring;
++    mri_decode_frame              cur_frame;
++    bool                          cur_frame_active = false;
++    uint64_t                      frame_seq        = 0;
++    uint32_t                      ring_count       = 0;
++    uint32_t                      ring_head        = 0;
++
++    // Live surgical mask state (flat [n_layers * n_experts])
++    int32_t              mask_mode = LLAMA_MOE_MRI_MASK_NONE;
++    std::string          mask_label;
++    std::vector<float>   logit_bias;
++    std::vector<uint8_t> zero_mask;
++    std::vector<uint8_t> layer_has_bias;
++    std::vector<uint8_t> layer_has_zero;
++    uint32_t             masked_count  = 0;
++    uint32_t             boosted_count = 0;
++    uint32_t             zeroed_count  = 0;
++
++    // Staging buffers during mask_begin .. mask_commit
++    int32_t              stage_mode = LLAMA_MOE_MRI_MASK_NONE;
++    std::string          stage_label;
++    std::vector<float>   stage_bias;
++    std::vector<uint8_t> stage_zero;
++
++    // Fast lock-free flags checked in ask=true callback
++    std::atomic<bool>     has_logit_bias{false};
++    std::atomic<bool>     has_zero_mask{false};
++    std::atomic<uint32_t> atomic_n_layers{40};
++    std::atomic<int32_t>  weight_hook_kind{MRI_WHOOK_AUTO};
++
++    // Pending probe layer (used only during first-layer auto-detection of weight tensor variant)
++    int32_t              probe_layer      = -1;
++    int64_t              probe_tokens     = 0;
++    int64_t              probe_k          = 0;
++    int32_t              probe_best_kind  = MRI_WHOOK_AUTO;
++    bool                 probe_has_data   = false;
++    std::vector<int32_t> probe_ids;
++    std::vector<float>   probe_weights;
++
++    // Scratch buffers owned by the compute thread inside eval callback
++    std::vector<uint8_t> raw_buf;
++    std::vector<float>   row_copy;
++    std::vector<float>   local_bias;
++    std::vector<uint8_t> local_zero;
++    std::vector<int32_t> last_topk_ids;
++    int32_t              last_topk_layer  = -1;
++    int64_t              last_topk_tokens = 0;
++    int64_t              last_topk_k      = 0;
++
++    void resize_geometry_locked(uint32_t nl, uint32_t ne, uint32_t tk) {
++        n_layers  = nl;
++        n_experts = ne;
++        top_k     = tk;
++        const size_t total = (size_t) nl * (size_t) ne;
++        const size_t frame_sz = (size_t) nl * (size_t) tk;
++
++        hits.assign(total, 0);
++        weight_sum.assign(total, 0.0);
++        decode_hits.assign(total, 0);
++        prefill_hits.assign(total, 0);
++        layer_seen.assign(nl, 0);
++
++        logit_bias.assign(total, 0.0f);
++        zero_mask.assign(total, 0);
++        layer_has_bias.assign(nl, 0);
++        layer_has_zero.assign(nl, 0);
++        stage_bias.assign(total, 0.0f);
++        stage_zero.assign(total, 0);
++
++        mask_mode     = LLAMA_MOE_MRI_MASK_NONE;
++        mask_label.clear();
++        stage_mode    = LLAMA_MOE_MRI_MASK_NONE;
++        stage_label.clear();
++        masked_count  = 0;
++        boosted_count = 0;
++        zeroed_count  = 0;
++        has_logit_bias.store(false, std::memory_order_release);
++        has_zero_mask.store(false, std::memory_order_release);
++
++        ring.resize(MRI_RING_SIZE);
++        for (auto & fr : ring) {
++            fr.seq = 0;
++            fr.experts.assign(frame_sz, 0);
++            fr.weights_q.assign(frame_sz, 0);
++        }
++        cur_frame.seq = 0;
++        cur_frame.experts.assign(frame_sz, 0);
++        cur_frame.weights_q.assign(frame_sz, 0);
++        cur_frame_active = false;
++        frame_seq        = 0;
++        ring_count       = 0;
++        ring_head        = 0;
++
++        total_tokens         = 0;
++        prefill_tokens       = 0;
++        decode_tokens        = 0;
++        masked_interventions = 0;
++        last_committed_layer = -1;
++        max_moe_layer_seen   = -1;
++        completed_passes     = 0;
++
++        probe_layer     = -1;
++        probe_tokens    = 0;
++        probe_k         = 0;
++        probe_best_kind = MRI_WHOOK_AUTO;
++        probe_has_data  = false;
++        probe_ids.clear();
++        probe_weights.clear();
++
++        weight_hook_kind.store(MRI_WHOOK_AUTO, std::memory_order_release);
++        atomic_n_layers.store(nl, std::memory_order_release);
++        initialized = true;
++    }
++
++    mri_state() {
++        resize_geometry_locked(40, 256, 8);
++        initialized = false;
++    }
++};
++
++mri_state & get_mri() {
++    static mri_state s;
++    return s;
++}
++
++bool parse_layer_name(const char * name, const char * prefix, size_t prefix_len, int32_t & out_layer) {
++    if (name == nullptr || std::strncmp(name, prefix, prefix_len) != 0) {
++        return false;
++    }
++    const char * p = name + prefix_len;
++    if (*p < '0' || *p > '9') {
++        return false;
++    }
++    int32_t val = 0;
++    while (*p >= '0' && *p <= '9') {
++        val = val * 10 + (*p - '0');
++        ++p;
++    }
++    if (*p != '\0') {
++        return false;
++    }
++    out_layer = val;
++    return true;
++}
++
++const char * mask_mode_name(int32_t mode) {
++    switch (mode) {
++        case LLAMA_MOE_MRI_MASK_NONE:    return "none";
++        case LLAMA_MOE_MRI_MASK_REROUTE: return "reroute";
++        case LLAMA_MOE_MRI_MASK_ZERO:    return "zero";
++        case LLAMA_MOE_MRI_MASK_BOOST:   return "boost";
++        case LLAMA_MOE_MRI_MASK_CUSTOM:  return "custom";
++        default:                         return "none";
++    }
++}
++
++const char * weight_hook_name(int32_t kind) {
++    switch (kind) {
++        case MRI_WHOOK_RAW:     return "raw";
++        case MRI_WHOOK_SOFTMAX: return "softmax";
++        case MRI_WHOOK_NORM:    return "norm";
++        default:                return "auto";
++    }
++}
++
++void append_json_escaped(std::string & out, const std::string & s) {
++    out.push_back('"');
++    for (unsigned char c : s) {
++        switch (c) {
++            case '"':  out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n";  break;
++            case '\r': out += "\\r";  break;
++            case '\t': out += "\\t";  break;
++            default:
++                if (c < 0x20) {
++                    char buf[8];
++                    std::snprintf(buf, sizeof(buf), "\\u%04x", (unsigned) c);
++                    out += buf;
++                } else {
++                    out.push_back((char) c);
++                }
++                break;
++        }
++    }
++    out.push_back('"');
++}
++
++// Handles both 2D [K, T] (ffn_moe_weights_norm-) and 3D [1, K, T] (ffn_moe_weights-, ffn_moe_weights_softmax-)
++bool match_weight_layout(const struct ggml_tensor * t, int64_t n_k, int64_t n_tok,
++                         size_t & stride_k, size_t & stride_tok) {
++    if (t->ne[0] == n_k && t->ne[1] == n_tok) {
++        stride_k   = t->nb[0];
++        stride_tok = t->nb[1];
++        return true;
++    }
++    if (t->ne[0] == 1 && t->ne[1] == n_k && t->ne[2] == n_tok) {
++        stride_k   = t->nb[1];
++        stride_tok = t->nb[2];
++        return true;
++    }
++    return false;
++}
++
++void push_cur_frame_locked(mri_state & st) {
++    if (!st.cur_frame_active) {
++        return;
++    }
++    st.frame_seq += 1;
++    st.cur_frame.seq = st.frame_seq;
++    st.ring[st.ring_head] = st.cur_frame;
++    st.ring_head = (st.ring_head + 1) % MRI_RING_SIZE;
++    if (st.ring_count < MRI_RING_SIZE) {
++        st.ring_count += 1;
++    }
++    st.cur_frame_active = false;
++}
++
++void commit_layer_locked(mri_state & st,
++                         int32_t il,
++                         int64_t n_tok,
++                         int64_t n_k,
++                         const int32_t * ids,
++                         const float * weights,
++                         uint64_t zeroed_now) {
++    if (il < 0 || (uint32_t) il >= st.n_layers || n_tok <= 0 || n_k <= 0) {
++        return;
++    }
++
++    const bool is_decode = (n_tok == 1);
++    const uint32_t n_exp = st.n_experts;
++    const uint32_t tk    = st.top_k;
++
++    // Detect start of a new forward pass regardless of dense leading/alternating layers
++    const bool is_new_pass = (st.last_committed_layer < 0 || il <= st.last_committed_layer);
++    if (is_new_pass) {
++        if (st.last_committed_layer >= 0) {
++            if (st.cur_frame_active) {
++                push_cur_frame_locked(st);
++            }
++            st.completed_passes += 1;
++        }
++        st.total_tokens += (uint64_t) n_tok;
++        if (is_decode) {
++            st.decode_tokens += 1;
++            std::fill(st.cur_frame.experts.begin(), st.cur_frame.experts.end(), 0);
++            std::fill(st.cur_frame.weights_q.begin(), st.cur_frame.weights_q.end(), 0);
++            st.cur_frame_active = true;
++        } else {
++            st.prefill_tokens += (uint64_t) n_tok;
++            st.cur_frame_active = false;
++        }
++    }
++
++    st.layer_seen[(size_t) il] = 1;
++    if (il > st.max_moe_layer_seen) {
++        st.max_moe_layer_seen = il;
++    }
++    st.last_committed_layer = il;
++    st.masked_interventions += zeroed_now;
++
++    const size_t layer_off = (size_t) il * (size_t) n_exp;
++    const size_t frame_off = (size_t) il * (size_t) tk;
++
++    for (int64_t tok = 0; tok < n_tok; ++tok) {
++        const size_t base = (size_t) (tok * n_k);
++        for (int64_t k = 0; k < n_k; ++k) {
++            const int32_t eid = ids[base + (size_t) k];
++            const float   w   = weights[base + (size_t) k];
++
++            if (eid >= 0 && (uint32_t) eid < n_exp) {
++                if (w > 0.0f) {
++                    const size_t idx = layer_off + (size_t) eid;
++                    st.hits[idx]       += 1;
++                    st.weight_sum[idx] += (double) w;
++                    if (is_decode) {
++                        st.decode_hits[idx] += 1;
++                    } else {
++                        st.prefill_hits[idx] += 1;
++                    }
++                }
++                if (is_decode && st.cur_frame_active && k < (int64_t) tk) {
++                    st.cur_frame.experts[frame_off + (size_t) k] = (uint16_t) eid;
++                    const int q = (int) std::lround(std::clamp(w, 0.0f, 1.0f) * 255.0f);
++                    st.cur_frame.weights_q[frame_off + (size_t) k] = (uint8_t) std::clamp(q, 0, 255);
++                }
++            }
++        }
++    }
++
++    // Flush completed decode frame immediately once max_moe_layer_seen is established
++    if (is_decode && st.cur_frame_active && st.completed_passes > 0 && il == st.max_moe_layer_seen) {
++        push_cur_frame_locked(st);
++    }
++}
++
++void flush_probe_locked(mri_state & st, bool lock_hook) {
++    if (!st.probe_has_data) {
++        return;
++    }
++    commit_layer_locked(st, st.probe_layer, st.probe_tokens, st.probe_k,
++                        st.probe_ids.data(), st.probe_weights.data(), 0);
++    if (lock_hook && st.probe_best_kind != MRI_WHOOK_AUTO &&
++        st.weight_hook_kind.load(std::memory_order_relaxed) == MRI_WHOOK_AUTO) {
++        st.weight_hook_kind.store(st.probe_best_kind, std::memory_order_release);
++        LLAMA_LOG_INFO("llama_moe_mri: auto-detected weight hook '%s' (first MoE layer=%d)\n",
++                       weight_hook_name(st.probe_best_kind), st.probe_layer);
++    }
++    st.probe_has_data = false;
++    st.probe_layer    = -1;
++}
++
++bool mri_eval_callback(struct ggml_tensor * t, bool ask, void * /*user_data*/) {
++    if (t == nullptr) {
++        return ask ? false : true;
++    }
++
++    auto & st = get_mri();
++    const uint32_t n_layers_limit = st.atomic_n_layers.load(std::memory_order_relaxed);
++    const int32_t  whook          = st.weight_hook_kind.load(std::memory_order_acquire);
++    int32_t il = -1;
++
++    static constexpr const char P_LOGITS[]   = "ffn_moe_logits-";
++    static constexpr const char P_TOPK[]     = "ffn_moe_topk-";
++    static constexpr const char P_W_RAW[]    = "ffn_moe_weights-";
++    static constexpr const char P_W_SM[]     = "ffn_moe_weights_softmax-";
++    static constexpr const char P_W_NORM[]   = "ffn_moe_weights_norm-";
++
++    if (ask) {
++        if (st.has_logit_bias.load(std::memory_order_relaxed) &&
++            parse_layer_name(t->name, P_LOGITS, sizeof(P_LOGITS) - 1, il)) {
++            return il >= 0 && (uint32_t) il < n_layers_limit;
++        }
++        if (parse_layer_name(t->name, P_TOPK, sizeof(P_TOPK) - 1, il)) {
++            return il >= 0 && (uint32_t) il < n_layers_limit;
++        }
++        if (whook == MRI_WHOOK_AUTO) {
++            if (parse_layer_name(t->name, P_W_RAW, sizeof(P_W_RAW) - 1, il) ||
++                parse_layer_name(t->name, P_W_SM, sizeof(P_W_SM) - 1, il) ||
++                parse_layer_name(t->name, P_W_NORM, sizeof(P_W_NORM) - 1, il)) {
++                return il >= 0 && (uint32_t) il < n_layers_limit;
++            }
++        } else if (whook == MRI_WHOOK_NORM) {
++            if (parse_layer_name(t->name, P_W_NORM, sizeof(P_W_NORM) - 1, il)) {
++                return il >= 0 && (uint32_t) il < n_layers_limit;
++            }
++        } else if (whook == MRI_WHOOK_SOFTMAX) {
++            if (parse_layer_name(t->name, P_W_SM, sizeof(P_W_SM) - 1, il)) {
++                return il >= 0 && (uint32_t) il < n_layers_limit;
++            }
++        } else if (whook == MRI_WHOOK_RAW) {
++            if (parse_layer_name(t->name, P_W_RAW, sizeof(P_W_RAW) - 1, il)) {
++                return il >= 0 && (uint32_t) il < n_layers_limit;
++            }
++        }
++        return false;
++    }
++
++    // 1) Pre-routing logits surgery (reroute / boost / custom logit bias)
++    if (parse_layer_name(t->name, P_LOGITS, sizeof(P_LOGITS) - 1, il)) {
++        if (il < 0 || (uint32_t) il >= n_layers_limit || t->type != GGML_TYPE_F32) {
++            return true;
++        }
++        const int64_t n_exp = t->ne[0];
++        const int64_t n_tok = t->ne[1];
++        if (n_exp <= 0 || n_exp > (int64_t) MRI_MAX_EXPERTS || n_tok <= 0) {
++            return true;
++        }
++
++        bool any_bias = false;
++        uint32_t top_k_cfg = 8;
++        {
++            std::lock_guard<std::mutex> lk(st.mtx);
++            if ((uint32_t) il < st.n_layers && (uint32_t) n_exp <= st.n_experts) {
++                any_bias  = (st.layer_has_bias[(size_t) il] != 0);
++                top_k_cfg = st.top_k;
++                if (any_bias) {
++                    st.local_bias.resize((size_t) n_exp);
++                    const float * src = st.logit_bias.data() + (size_t) il * (size_t) st.n_experts;
++                    std::memcpy(st.local_bias.data(), src, (size_t) n_exp * sizeof(float));
++                }
++            }
++        }
++        if (!any_bias) {
++            return true;
++        }
++
++        const size_t nbytes = ggml_nbytes(t);
++        st.raw_buf.resize(nbytes);
++        ggml_backend_tensor_get(t, st.raw_buf.data(), 0, nbytes);
++
++        uint64_t deflections = 0;
++        st.row_copy.resize((size_t) n_exp);
++
++        for (int64_t tok = 0; tok < n_tok; ++tok) {
++            float * row = reinterpret_cast<float *>(st.raw_buf.data() + (size_t) tok * t->nb[1]);
++
++            const uint32_t k_chk = std::min<uint32_t>(top_k_cfg, (uint32_t) n_exp);
++            std::memcpy(st.row_copy.data(), row, (size_t) n_exp * sizeof(float));
++            std::nth_element(st.row_copy.data(), st.row_copy.data() + (k_chk - 1),
++                             st.row_copy.data() + n_exp, std::greater<float>());
++            const float kth_before = st.row_copy[k_chk - 1];
++
++            for (int64_t e = 0; e < n_exp; ++e) {
++                const float b = st.local_bias[(size_t) e];
++                if (b != 0.0f) {
++                    if (b < -100.0f && row[e] >= kth_before) {
++                        ++deflections;
++                    } else if (b > 0.0f && row[e] < kth_before && row[e] + b >= kth_before) {
++                        ++deflections;
++                    }
++                    row[e] += b;
++                }
++            }
++        }
++
++        ggml_backend_tensor_set(t, st.raw_buf.data(), 0, nbytes);
++
++        if (deflections > 0) {
++            std::lock_guard<std::mutex> lk(st.mtx);
++            st.masked_interventions += deflections;
++        }
++        return true;
++    }
++
++    // 2) Capture selected top-k expert IDs (handles both strided view and contiguous tensors)
++    if (parse_layer_name(t->name, P_TOPK, sizeof(P_TOPK) - 1, il)) {
++        if (il < 0 || (uint32_t) il >= n_layers_limit || t->type != GGML_TYPE_I32) {
++            return true;
++        }
++        // If we were probing the first MoE layer, lock in the highest-priority weight tensor seen!
++        if (whook == MRI_WHOOK_AUTO) {
++            std::lock_guard<std::mutex> lk(st.mtx);
++            if (st.probe_has_data) {
++                flush_probe_locked(st, true);
++            }
++        }
++
++        const int64_t n_k   = t->ne[0];
++        const int64_t n_tok = t->ne[1];
++        if (n_k <= 0 || n_k > (int64_t) MRI_MAX_TOPK || n_tok <= 0) {
++            return true;
++        }
++
++        const size_t nbytes = ggml_nbytes(t);
++        st.raw_buf.resize(nbytes);
++        ggml_backend_tensor_get(t, st.raw_buf.data(), 0, nbytes);
++
++        st.last_topk_ids.resize((size_t) (n_tok * n_k));
++        for (int64_t tok = 0; tok < n_tok; ++tok) {
++            const uint8_t * row_ptr = st.raw_buf.data() + (size_t) tok * t->nb[1];
++            for (int64_t k = 0; k < n_k; ++k) {
++                int32_t eid = 0;
++                std::memcpy(&eid, row_ptr + (size_t) k * t->nb[0], sizeof(int32_t));
++                st.last_topk_ids[(size_t) (tok * n_k + k)] = eid;
++            }
++        }
++        st.last_topk_layer  = il;
++        st.last_topk_tokens = n_tok;
++        st.last_topk_k      = n_k;
++        return true;
++    }
++
++    // 3) Capture routing weights (auto-supports norm / softmax / raw across all MoE architectures)
++    int32_t matched_kind = MRI_WHOOK_AUTO;
++    if (parse_layer_name(t->name, P_W_NORM, sizeof(P_W_NORM) - 1, il)) {
++        matched_kind = MRI_WHOOK_NORM;
++    } else if (parse_layer_name(t->name, P_W_SM, sizeof(P_W_SM) - 1, il)) {
++        matched_kind = MRI_WHOOK_SOFTMAX;
++    } else if (parse_layer_name(t->name, P_W_RAW, sizeof(P_W_RAW) - 1, il)) {
++        matched_kind = MRI_WHOOK_RAW;
++    }
++
++    if (matched_kind != MRI_WHOOK_AUTO) {
++        if (il < 0 || (uint32_t) il >= n_layers_limit || t->type != GGML_TYPE_F32) {
++            return true;
++        }
++        const int32_t cur_hook = st.weight_hook_kind.load(std::memory_order_acquire);
++        if (cur_hook != MRI_WHOOK_AUTO && matched_kind != cur_hook) {
++            return true;
++        }
++        if (il != st.last_topk_layer || st.last_topk_tokens <= 0 || st.last_topk_k <= 0) {
++            return true;
++        }
++
++        const int64_t n_k   = st.last_topk_k;
++        const int64_t n_tok = st.last_topk_tokens;
++        size_t stride_k = 0;
++        size_t stride_tok = 0;
++        if (!match_weight_layout(t, n_k, n_tok, stride_k, stride_tok)) {
++            return true;
++        }
++
++        const size_t nbytes = ggml_nbytes(t);
++        st.raw_buf.resize(nbytes);
++        ggml_backend_tensor_get(t, st.raw_buf.data(), 0, nbytes);
++
++        // Apply optional zero-mask ablation (only when weight hook is already locked, or on norm/softmax)
++        bool do_zero = false;
++        uint32_t n_exp_snap = 0;
++        if (st.has_zero_mask.load(std::memory_order_relaxed) &&
++            (whook != MRI_WHOOK_AUTO || matched_kind >= MRI_WHOOK_SOFTMAX)) {
++            std::lock_guard<std::mutex> lk(st.mtx);
++            if ((uint32_t) il < st.n_layers && st.layer_has_zero[(size_t) il] != 0) {
++                do_zero    = true;
++                n_exp_snap = st.n_experts;
++                st.local_zero.resize(n_exp_snap);
++                const uint8_t * src = st.zero_mask.data() + (size_t) il * (size_t) n_exp_snap;
++                std::memcpy(st.local_zero.data(), src, n_exp_snap);
++            }
++        }
++
++        uint64_t zeroed_now = 0;
++        if (do_zero) {
++            bool modified = false;
++            for (int64_t tok = 0; tok < n_tok; ++tok) {
++                uint8_t * row_ptr = st.raw_buf.data() + (size_t) tok * stride_tok;
++                for (int64_t k = 0; k < n_k; ++k) {
++                    const int32_t eid = st.last_topk_ids[(size_t) (tok * n_k + k)];
++                    if (eid >= 0 && (uint32_t) eid < n_exp_snap && st.local_zero[(size_t) eid]) {
++                        float z = 0.0f;
++                        std::memcpy(row_ptr + (size_t) k * stride_k, &z, sizeof(float));
++                        modified = true;
++                        ++zeroed_now;
++                    }
++                }
++            }
++            if (modified) {
++                ggml_backend_tensor_set(t, st.raw_buf.data(), 0, nbytes);
++            }
++        }
++
++        // Unpack flat [n_tok * n_k] weights
++        std::vector<float> flat_w((size_t) (n_tok * n_k));
++        for (int64_t tok = 0; tok < n_tok; ++tok) {
++            const uint8_t * row_ptr = st.raw_buf.data() + (size_t) tok * stride_tok;
++            for (int64_t k = 0; k < n_k; ++k) {
++                float w = 0.0f;
++                std::memcpy(&w, row_ptr + (size_t) k * stride_k, sizeof(float));
++                flat_w[(size_t) (tok * n_k + k)] = w;
++            }
++        }
++
++        std::lock_guard<std::mutex> lk(st.mtx);
++        if (st.weight_hook_kind.load(std::memory_order_relaxed) == MRI_WHOOK_AUTO) {
++            // Stage first layer until next MoE layer starts so norm/softmax overwrites raw cleanly
++            if (!st.probe_has_data || il != st.probe_layer || matched_kind >= st.probe_best_kind) {
++                st.probe_layer     = il;
++                st.probe_tokens    = n_tok;
++                st.probe_k         = n_k;
++                st.probe_best_kind = matched_kind;
++                st.probe_ids       = st.last_topk_ids;
++                st.probe_weights   = std::move(flat_w);
++                st.probe_has_data  = true;
++            }
++        } else {
++            commit_layer_locked(st, il, n_tok, n_k,
++                                st.last_topk_ids.data(), flat_w.data(), zeroed_now);
++        }
++        return true;
++    }
++
++    return true;
++}
++
++} // namespace
++
++void llama_moe_mri_init_model(uint32_t n_layers, uint32_t n_experts, uint32_t top_k) {
++    auto & st = get_mri();
++    std::lock_guard<std::mutex> lk(st.mtx);
++    const uint32_t nl = std::min<uint32_t>(std::max<uint32_t>(n_layers, 1), MRI_MAX_LAYERS);
++    const uint32_t ne = std::min<uint32_t>(std::max<uint32_t>(n_experts, 1), MRI_MAX_EXPERTS);
++    const uint32_t tk = std::min<uint32_t>(std::max<uint32_t>(top_k, 1), MRI_MAX_TOPK);
++    if (!st.initialized || st.n_layers != nl || st.n_experts != ne || st.top_k != tk) {
++        st.resize_geometry_locked(nl, ne, tk);
++    }
++    LLAMA_LOG_INFO("%s: Universal MoE Brain MRI probe armed for %u layers x %u experts (top_k=%u)\n",
++                   __func__, st.n_layers, st.n_experts, st.top_k);
++}
++
++ggml_backend_sched_eval_callback llama_moe_mri_get_eval_cb(void) {
++    return mri_eval_callback;
++}
++
++extern "C" {
++
++bool llama_moe_mri_enabled(void) {
++    static const bool enabled = []() {
++        const char * v = std::getenv("LLAMA_MOE_MRI");
++        if (!v || !*v) {
++            return false;
++        }
++        return std::strcmp(v, "1") == 0 ||
++               std::strcmp(v, "true") == 0 ||
++               std::strcmp(v, "TRUE") == 0 ||
++               std::strcmp(v, "on") == 0 ||
++               std::strcmp(v, "ON") == 0;
++    }();
++    return enabled;
++}
++
++void llama_moe_mri_reset(void) {
++    auto & st = get_mri();
++    std::lock_guard<std::mutex> lk(st.mtx);
++    st.total_tokens         = 0;
++    st.prefill_tokens       = 0;
++    st.decode_tokens        = 0;
++    st.masked_interventions = 0;
++    std::fill(st.hits.begin(), st.hits.end(), 0);
++    std::fill(st.weight_sum.begin(), st.weight_sum.end(), 0.0);
++    std::fill(st.decode_hits.begin(), st.decode_hits.end(), 0);
++    std::fill(st.prefill_hits.begin(), st.prefill_hits.end(), 0);
++    st.last_committed_layer = -1;
++    st.probe_has_data       = false;
++    st.probe_layer          = -1;
++    st.frame_seq            = 0;
++    st.ring_count           = 0;
++    st.ring_head            = 0;
++    st.cur_frame_active     = false;
++}
++
++void llama_moe_mri_mask_clear(void) {
++    auto & st = get_mri();
++    std::lock_guard<std::mutex> lk(st.mtx);
++    st.mask_mode = LLAMA_MOE_MRI_MASK_NONE;
++    st.mask_label.clear();
++    std::fill(st.logit_bias.begin(), st.logit_bias.end(), 0.0f);
++    std::fill(st.zero_mask.begin(), st.zero_mask.end(), 0);
++    std::fill(st.layer_has_bias.begin(), st.layer_has_bias.end(), 0);
++    std::fill(st.layer_has_zero.begin(), st.layer_has_zero.end(), 0);
++    st.masked_count  = 0;
++    st.boosted_count = 0;
++    st.zeroed_count  = 0;
++    st.has_logit_bias.store(false, std::memory_order_release);
++    st.has_zero_mask.store(false, std::memory_order_release);
++}
++
++void llama_moe_mri_mask_begin(int32_t mode, const char * label) {
++    auto & st = get_mri();
++    std::lock_guard<std::mutex> lk(st.mtx);
++    st.stage_mode  = mode;
++    st.stage_label = label ? std::string(label) : std::string();
++    std::fill(st.stage_bias.begin(), st.stage_bias.end(), 0.0f);
++    std::fill(st.stage_zero.begin(), st.stage_zero.end(), 0);
++}
++
++void llama_moe_mri_mask_set_bias(int32_t layer, int32_t expert, float bias) {
++    auto & st = get_mri();
++    std::lock_guard<std::mutex> lk(st.mtx);
++    if (layer < 0 || (uint32_t) layer >= st.n_layers ||
++        expert < 0 || (uint32_t) expert >= st.n_experts) {
++        return;
++    }
++    st.stage_bias[(size_t) layer * (size_t) st.n_experts + (size_t) expert] = bias;
++}
++
++void llama_moe_mri_mask_set_zero(int32_t layer, int32_t expert, bool zeroed) {
++    auto & st = get_mri();
++    std::lock_guard<std::mutex> lk(st.mtx);
++    if (layer < 0 || (uint32_t) layer >= st.n_layers ||
++        expert < 0 || (uint32_t) expert >= st.n_experts) {
++        return;
++    }
++    st.stage_zero[(size_t) layer * (size_t) st.n_experts + (size_t) expert] = zeroed ? 1 : 0;
++}
++
++void llama_moe_mri_mask_commit(void) {
++    auto & st = get_mri();
++    std::lock_guard<std::mutex> lk(st.mtx);
++
++    st.mask_mode  = st.stage_mode;
++    st.mask_label = st.stage_label;
++    st.logit_bias = st.stage_bias;
++    st.zero_mask  = st.stage_zero;
++    std::fill(st.layer_has_bias.begin(), st.layer_has_bias.end(), 0);
++    std::fill(st.layer_has_zero.begin(), st.layer_has_zero.end(), 0);
++
++    uint32_t n_masked  = 0;
++    uint32_t n_boosted = 0;
++    uint32_t n_zeroed  = 0;
++    bool any_bias = false;
++    bool any_zero = false;
++
++    for (uint32_t l = 0; l < st.n_layers; ++l) {
++        const size_t base = (size_t) l * (size_t) st.n_experts;
++        for (uint32_t e = 0; e < st.n_experts; ++e) {
++            const float b = st.logit_bias[base + e];
++            if (b != 0.0f) {
++                st.layer_has_bias[l] = 1;
++                any_bias = true;
++                if (b < 0.0f) {
++                    ++n_masked;
++                } else {
++                    ++n_boosted;
++                }
++            }
++            if (st.zero_mask[base + e] != 0) {
++                st.layer_has_zero[l] = 1;
++                any_zero = true;
++                ++n_zeroed;
++            }
++        }
++    }
++
++    st.masked_count  = n_masked;
++    st.boosted_count = n_boosted;
++    st.zeroed_count  = n_zeroed;
++    st.has_logit_bias.store(any_bias, std::memory_order_release);
++    st.has_zero_mask.store(any_zero, std::memory_order_release);
++
++    LLAMA_LOG_INFO("%s: surgical mask active mode=%s label=\"%s\" masked=%u boosted=%u zeroed=%u\n",
++                   __func__, mask_mode_name(st.mask_mode), st.mask_label.c_str(),
++                   n_masked, n_boosted, n_zeroed);
++}
++
++char * llama_moe_mri_get_stats_json(int32_t max_frames, uint64_t since_seq, bool include_matrix) {
++    auto & st = get_mri();
++    std::lock_guard<std::mutex> lk(st.mtx);
++
++    // Flush any single-layer pending probe before snapshot
++    if (st.probe_has_data) {
++        flush_probe_locked(st, false);
++    }
++
++    const uint32_t nl = st.n_layers;
++    const uint32_t ne = st.n_experts;
++    const uint32_t tk = st.top_k;
++
++    std::string out;
++    out.reserve(include_matrix ? (size_t) nl * (size_t) ne * 28 + 16384 : 32768);
++
++    char num[512];
++    out += "{\"enabled\":";
++    out += llama_moe_mri_enabled() ? "true" : "false";
++    std::snprintf(num, sizeof(num),
++        ",\"n_layers\":%u,\"n_experts\":%u,\"top_k\":%u"
++        ",\"weight_hook\":\"%s\""
++        ",\"total_tokens\":%llu,\"prefill_tokens\":%llu,\"decode_tokens\":%llu"
++        ",\"masked_interventions\":%llu,\"frame_seq\":%llu",
++        nl, ne, tk,
++        weight_hook_name(st.weight_hook_kind.load(std::memory_order_relaxed)),
++        (unsigned long long) st.total_tokens,
++        (unsigned long long) st.prefill_tokens,
++        (unsigned long long) st.decode_tokens,
++        (unsigned long long) st.masked_interventions,
++        (unsigned long long) st.frame_seq);
++    out += num;
++
++    out += ",\"moe_layers\":[";
++    bool first_ml = true;
++    for (uint32_t l = 0; l < nl; ++l) {
++        if (st.layer_seen[l]) {
++            if (!first_ml) out.push_back(',');
++            first_ml = false;
++            std::snprintf(num, sizeof(num), "%u", l);
++            out += num;
++        }
++    }
++    out += "]";
++
++    out += ",\"mask\":{\"mode\":\"";
++    out += mask_mode_name(st.mask_mode);
++    out += "\",\"label\":";
++    append_json_escaped(out, st.mask_label);
++    std::snprintf(num, sizeof(num),
++        ",\"masked_count\":%u,\"boosted_count\":%u,\"zeroed_count\":%u}",
++        st.masked_count, st.boosted_count, st.zeroed_count);
++    out += num;
++
++    if (include_matrix) {
++        auto dump_u64_mat = [&](const char * key, const std::vector<uint64_t> & mat) {
++            out += ",\"";
++            out += key;
++            out += "\":[";
++            for (uint32_t l = 0; l < nl; ++l) {
++                if (l > 0) out.push_back(',');
++                out.push_back('[');
++                const size_t base = (size_t) l * (size_t) ne;
++                for (uint32_t e = 0; e < ne; ++e) {
++                    if (e > 0) out.push_back(',');
++                    std::snprintf(num, sizeof(num), "%llu", (unsigned long long) mat[base + e]);
++                    out += num;
++                }
++                out.push_back(']');
++            }
++            out.push_back(']');
++        };
++
++        dump_u64_mat("hits", st.hits);
++        dump_u64_mat("decode_hits", st.decode_hits);
++        dump_u64_mat("prefill_hits", st.prefill_hits);
++
++        out += ",\"weight_sum\":[";
++        for (uint32_t l = 0; l < nl; ++l) {
++            if (l > 0) out.push_back(',');
++            out.push_back('[');
++            const size_t base = (size_t) l * (size_t) ne;
++            for (uint32_t e = 0; e < ne; ++e) {
++                if (e > 0) out.push_back(',');
++                const double v = st.weight_sum[base + e];
++                if (v <= 0.0) {
++                    out.push_back('0');
++                } else {
++                    const unsigned long long scaled = (unsigned long long) std::llround(v * 1000.0);
++                    std::snprintf(num, sizeof(num), "%llu.%03llu", scaled / 1000ULL, scaled % 1000ULL);
++                    out += num;
++                }
++            }
++            out.push_back(']');
++        }
++        out.push_back(']');
++    }
++
++    // Export recent decode frames (chronological order)
++    out += ",\"frames\":[";
++    if (max_frames > 0 && st.ring_count > 0) {
++        const uint32_t cap = std::min<uint32_t>((uint32_t) max_frames, st.ring_count);
++        const uint32_t oldest = (st.ring_head + MRI_RING_SIZE - st.ring_count) % MRI_RING_SIZE;
++        const uint32_t start_offset = st.ring_count - cap;
++        bool first_frame = true;
++        for (uint32_t i = start_offset; i < st.ring_count; ++i) {
++            const auto & fr = st.ring[(oldest + i) % MRI_RING_SIZE];
++            if (fr.seq <= since_seq) {
++                continue;
++            }
++            if (!first_frame) out.push_back(',');
++            first_frame = false;
++            std::snprintf(num, sizeof(num), "{\"seq\":%llu,\"e\":[", (unsigned long long) fr.seq);
++            out += num;
++            for (uint32_t l = 0; l < nl; ++l) {
++                if (l > 0) out.push_back(',');
++                out.push_back('[');
++                const size_t fbase = (size_t) l * (size_t) tk;
++                for (uint32_t k = 0; k < tk; ++k) {
++                    if (k > 0) out.push_back(',');
++                    std::snprintf(num, sizeof(num), "%u", (unsigned) fr.experts[fbase + k]);
++                    out += num;
++                }
++                out.push_back(']');
++            }
++            out += "],\"w\":[";
++            for (uint32_t l = 0; l < nl; ++l) {
++                if (l > 0) out.push_back(',');
++                out.push_back('[');
++                const size_t fbase = (size_t) l * (size_t) tk;
++                for (uint32_t k = 0; k < tk; ++k) {
++                    if (k > 0) out.push_back(',');
++                    std::snprintf(num, sizeof(num), "%u", (unsigned) fr.weights_q[fbase + k]);
++                    out += num;
++                }
++                out.push_back(']');
++            }
++            out += "]}";
++        }
++    }
++    out += "]}";
++
++    char * res = (char *) std::malloc(out.size() + 1);
++    if (res) {
++        std::memcpy(res, out.data(), out.size() + 1);
++    }
++    return res;
++}
++
++void llama_moe_mri_free_str(char * s) {
++    std::free(s);
++}
++
++} // extern "C"
+--- /dev/null
++++ b/src/llama-moe-mri.h
+@@ -0,0 +1,9 @@
++#pragma once
++
++#include "ggml-backend.h"
++#include "llama.h"
++
++#include <cstdint>
++
++void llama_moe_mri_init_model(uint32_t n_layers, uint32_t n_experts, uint32_t top_k);
++ggml_backend_sched_eval_callback llama_moe_mri_get_eval_cb(void);
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3655,3 +3655,19 @@
+ 
+     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+ };
++
++// Kotik Mur (Librenox): GLA + GQA hybrid with n-gram PLE
++struct llama_model_mur : public llama_model_base {
++    llama_model_mur(const struct llama_model_params & params) : llama_model_base(params) {}
++    void load_arch_hparams(llama_model_loader & ml) override;
++    void load_arch_tensors(llama_model_loader & ml) override;
++
++    struct graph : public llm_build_delta_net_base {
++        graph(const llm_graph_params & params);
++    };
++
++    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
++
++    // n-gram PLE token tail per sequence: {last, second last} (prototype, single context)
++    mutable std::map<llama_seq_id, std::array<llama_token, 2>> ple_tail;
++};
+--- /dev/null
++++ b/src/models/mur.cpp
+@@ -0,0 +1,378 @@
++#include "models.h"
++#include "llama-memory-recurrent.h"
++#include "ggml-backend.h"
++
++#include <array>
++#include <cstdint>
++#include <vector>
++
++// ---------------------------------------------------------------------------
++// Kotik Mur (Librenox). Decoder-only hybrid:
++//   il % full_attention_interval == full_attention_interval - 1 -> GQA full attention
++//   otherwise -> Gated Linear Attention (GLA) with depthwise conv1d (kernel 4)
++// Input embeddings get an n-gram hash PLE term (max_n=3, heads=8, buckets=65536, dim=16).
++// ---------------------------------------------------------------------------
++
++void llama_model_mur::load_arch_hparams(llama_model_loader & ml) {
++    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
++    ml.get_key(LLM_KV_EMBEDDING_SCALE,             hparams.f_embedding_scale, false);
++
++    uint32_t full_interval = 4;
++    ml.get_key(LLM_KV_FULL_ATTENTION_INTERVAL, full_interval, false);
++    hparams.set_recr_pattern(full_interval, /*dense_first =*/ false);
++
++    ml.get_key(LLM_KV_MUR_LA_HEAD_COUNT,  hparams.mur_la_heads,       false);
++    ml.get_key(LLM_KV_MUR_LA_HEAD_DIM,    hparams.mur_la_head_dim,    false);
++    ml.get_key(LLM_KV_MUR_LA_CONV_KERNEL, hparams.mur_la_conv_kernel, false);
++    ml.get_key(LLM_KV_MUR_PLE_MAX_N,      hparams.mur_ple_max_n,      false);
++    ml.get_key(LLM_KV_MUR_PLE_HEADS,      hparams.mur_ple_heads,      false);
++    ml.get_key(LLM_KV_MUR_PLE_BUCKETS,    hparams.mur_ple_buckets,    false);
++    ml.get_key(LLM_KV_MUR_PLE_DIM,        hparams.mur_ple_dim,        false);
++
++    if (hparams.mur_la_heads == 0) {
++        hparams.mur_la_heads = hparams.n_head();
++    }
++    if (hparams.mur_la_head_dim == 0) {
++        hparams.mur_la_head_dim = hparams.n_embd_head_k_full;
++    }
++    if (hparams.mur_la_conv_kernel == 0) {
++        hparams.mur_la_conv_kernel = 4;
++    }
++    if (hparams.mur_ple_max_n > 3) {
++        throw std::runtime_error("mur: ngram_ple.max_n > 3 is not supported");
++    }
++    type = LLM_TYPE_UNKNOWN;
++}
++
++void llama_model_mur::load_arch_tensors(llama_model_loader &) {
++    LLAMA_LOAD_LOCALS;
++
++    const int64_t n_embd_head = hparams.n_embd_head_k_full;
++    const int64_t hd_la       = hparams.mur_la_head_dim;
++
++    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
++
++    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
++    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
++    if (output == NULL) {
++        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
++    }
++
++    if (hparams.mur_ple_heads > 0) {
++        ngram_ple_table = create_tensor(tn(LLM_TENSOR_NGRAM_PLE_TABLE, "weight"),
++                { (int64_t) hparams.mur_ple_dim, (int64_t) hparams.mur_ple_heads * hparams.mur_ple_buckets }, 0);
++        ngram_ple_proj = create_tensor(tn(LLM_TENSOR_NGRAM_PLE_PROJ, "weight"),
++                { (int64_t) hparams.mur_ple_dim * hparams.mur_ple_heads, n_embd }, 0);
++    }
++
++    for (int i = 0; i < n_layer; ++i) {
++        auto & layer = layers[i];
++        const bool is_gla = hparams.is_recr(i);
++
++        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
++        layer.ffn_norm  = create_tensor(tn(LLM_TENSOR_FFN_NORM,  "weight", i), {n_embd}, 0);
++
++        if (is_gla) {
++            create_tensor_qkv(layer, i, n_embd, n_embd, n_embd, n_embd, 0);
++            layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd, n_embd}, 0);
++            layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), {hd_la}, 0);
++            layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), {hd_la}, 0);
++            layer.attn_v_gate   = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, (int64_t) hparams.mur_la_heads}, 0);
++            layer.attn_v_gate_b = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "bias",   i), { (int64_t) hparams.mur_la_heads }, 0);
++            layer.ssm_conv1d   = create_tensor(tn(LLM_TENSOR_SSM_CONV1D, "weight", i),
++                    { (int64_t) hparams.mur_la_conv_kernel, 3 * n_embd }, 0);
++            layer.ssm_conv1d_b = create_tensor(tn(LLM_TENSOR_SSM_CONV1D, "bias", i), {3 * n_embd}, 0);
++        } else {
++            create_tensor_qkv(layer, i, n_embd, n_embd, hparams.n_embd_k_gqa(i), hparams.n_embd_v_gqa(i), 0);
++            layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd, n_embd}, 0);
++            layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), {n_embd_head}, 0);
++            layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), {n_embd_head}, 0);
++        }
++
++        layer.out_scale = create_tensor(tn(LLM_TENSOR_LAYER_OUT_SCALE, "weight", i), {1}, TENSOR_NOT_REQUIRED);
++
++        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff}, 0);
++        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
++        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
++    }
++}
++
++std::unique_ptr<llm_graph_context> llama_model_mur::build_arch_graph(const llm_graph_params & params) const {
++    return std::make_unique<graph>(params);
++}
++
++// ---------------------------------------------------------------------------
++// PLE graph input: hashed n-gram ids computed on the host for the current ubatch
++// ---------------------------------------------------------------------------
++
++class llm_graph_input_mur : public llm_graph_input_i {
++public:
++    llm_graph_input_mur(const llama_model_mur & model, int64_t n_tokens) : model(model), n_tokens(n_tokens) {}
++
++    void set_input(const llama_ubatch * ubatch) override {
++        if (ple_ids == nullptr || ple_ids->buffer == nullptr) {
++            return;
++        }
++        const auto & hp = model.hparams;
++        const int64_t H   = hp.mur_ple_heads;
++        const int64_t B   = hp.mur_ple_buckets;
++        const int64_t max_n = hp.mur_ple_max_n;
++        const int64_t nm  = max_n - 1;
++        const int64_t nt  = ubatch->n_tokens;
++
++        std::vector<int32_t> ids((size_t) (nm * nt * H), 0);
++        if (ubatch->token != nullptr && nt == n_tokens) {
++            std::map<llama_seq_id, std::array<llama_token, 2>> tail = model.ple_tail;
++
++            for (int64_t i = 0; i < nt; ++i) {
++                const llama_seq_id seq = ubatch->seq_id ? ubatch->seq_id[i][0] : 0;
++                const llama_pos    pos = ubatch->pos[i];
++                const llama_token  tok = ubatch->token[i];
++
++                llama_token p1 = 0, p2 = 0;
++                if (pos > 0) {
++                    const bool prev_same = i > 0 && ubatch->pos[i - 1] == pos - 1 &&
++                        (!ubatch->seq_id || ubatch->seq_id[i - 1][0] == seq);
++                    if (prev_same) {
++                        p1 = ubatch->token[i - 1];
++                        const bool prev2_same = i > 1 && ubatch->pos[i - 2] == pos - 2 &&
++                            (!ubatch->seq_id || ubatch->seq_id[i - 2][0] == seq);
++                        if (pos > 1) {
++                            if (prev2_same) {
++                                p2 = ubatch->token[i - 2];
++                            } else {
++                                const auto it = model.ple_tail.find(seq);
++                                p2 = it != model.ple_tail.end() ? it->second[1] : 0;
++                            }
++                        }
++                    } else {
++                        const auto it = model.ple_tail.find(seq);
++                        p1 = it != model.ple_tail.end() ? it->second[0] : 0;
++                        p2 = it != model.ple_tail.end() ? it->second[1] : 0;
++                    }
++                }
++                const llama_token win[3] = { tok, p1, p2 }; // win[n-1], n = 2..max_n
++
++                for (int64_t h = 0; h < H; ++h) {
++                    const uint64_t head_seed = (uint64_t) (h * 7919 + 17);
++                    for (int64_t ni = 0; ni < nm; ++ni) {
++                        const int64_t n = ni + 2;
++                        const uint64_t n_seed = (uint64_t) (n * 104729 + 3);
++                        uint64_t hh = 0;
++                        for (int64_t p = 0; p < n; ++p) {
++                            // token at position (t - n + 1 + p): p = n-1 is tok, p = n-2 is p1
++                            const uint64_t t = (uint64_t) (int64_t) win[n - 1 - p];
++                            hh = (hh * 1000003ULL + t + n_seed + head_seed) % (uint64_t) B;
++                        }
++                        ids[(size_t) ((ni * nt + i) * H + h)] = (int32_t) (h * B + (int64_t) hh);
++                    }
++                }
++                tail[seq] = { tok, p1 };
++            }
++            model.ple_tail = tail;
++        }
++        ggml_backend_tensor_set(ple_ids, ids.data(), 0, ids.size() * sizeof(int32_t));
++    }
++
++    bool can_reuse(const llm_graph_params & params) override {
++        const auto & hp = model.hparams;
++        return ple_ids != nullptr &&
++            ple_ids->ne[0] == params.ubatch.n_tokens * (int64_t) hp.mur_ple_heads * (int64_t) (hp.mur_ple_max_n - 1);
++    }
++
++    ggml_tensor * ple_ids = nullptr;
++    const llama_model_mur & model;
++    int64_t n_tokens = 0;
++};
++
++// ---------------------------------------------------------------------------
++// Graph
++// ---------------------------------------------------------------------------
++
++llama_model_mur::graph::graph(const llm_graph_params & params) :
++    llm_build_delta_net_base(params) {
++    const auto & mm = static_cast<const llama_model_mur &>(model);
++    const auto & hp = hparams;
++
++    const int64_t n_embd_head = hp.n_embd_head_k_full;
++    const int64_t n_head      = hp.n_head();
++    const int64_t n_head_kv   = hp.n_head_kv(0);
++    const int64_t n_tokens    = ubatch.n_tokens;
++    const int64_t n_seqs      = ubatch.n_seqs;
++    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
++
++    ggml_tensor * cur = build_inp_embd(model.tok_embd);
++    cb(cur, "model.embed_tokens", -1);
++
++    // n-gram PLE added to the (already scaled) token embeddings
++    if (hp.mur_ple_heads > 0 && model.ngram_ple_table != nullptr) {
++        const int64_t H    = hp.mur_ple_heads;
++        const int64_t dim  = hp.mur_ple_dim;
++        const int64_t max_n = hp.mur_ple_max_n;
++        const int64_t nm   = max_n - 1;
++
++        auto inp_ple = std::make_unique<llm_graph_input_mur>(mm, n_tokens);
++        ggml_tensor * ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens * H * nm);
++        inp_ple->ple_ids = ids;
++        ggml_set_input(ids);
++        res->add_input(std::move(inp_ple));
++
++        ggml_tensor * ple_sum = nullptr;
++        for (int64_t ni = 0; ni < nm; ++ni) {
++            ggml_tensor * ids_n = ggml_view_1d(ctx0, ids, n_tokens * H,
++                    ni * n_tokens * H * sizeof(int32_t));
++            ggml_tensor * rows = ggml_get_rows(ctx0, model.ngram_ple_table, ids_n); // [dim, n_tokens*H]
++            rows = ggml_cast(ctx0, rows, GGML_TYPE_F32);
++            rows = ggml_reshape_3d(ctx0, rows, dim, H, n_tokens);                   // [dim, H, T]
++            ple_sum = (ni == 0) ? rows : ggml_add(ctx0, ple_sum, rows);
++        }
++        ggml_tensor * ple_flat = ggml_cont_2d(ctx0, ple_sum, dim * H, n_tokens);
++        ggml_tensor * ple_out  = build_lora_mm(model.ngram_ple_proj, ple_flat);     // [n_embd, T]
++        cb(ple_out, "ngram_ple_out", -1);
++        cur = ggml_add(ctx0, cur, ple_out);
++    }
++
++    ggml_tensor * inp_pos     = build_inp_pos();
++    auto * inp = build_inp_mem_hybrid();
++    ggml_tensor * inp_out_ids = build_inp_out_ids();
++
++    const float kq_scale = hp.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hp.f_attention_scale;
++
++    for (int il = 0; il < n_layer; ++il) {
++        const auto & layer = model.layers[il];
++        ggml_tensor * inpSA = cur;
++
++        cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
++        cb(cur, "attn_norm", il);
++
++        if (hp.is_recr(il)) {
++            // ---- Gated Linear Attention layer ----
++            GGML_ASSERT(n_seqs != 0);
++            GGML_ASSERT(ubatch.equal_seqs());
++            GGML_ASSERT(n_tokens == n_seq_tokens * n_seqs);
++
++            const int64_t H = hp.mur_la_heads;
++            const int64_t D = hp.mur_la_head_dim;
++            const int64_t HD = H * D;
++            const int64_t K  = hp.mur_la_conv_kernel;
++            const auto * mctx_cur = inp->get_recr()->mctx;
++
++            ggml_tensor * q = build_lora_mm(layer.wq, cur); // [HD, T]
++            ggml_tensor * k = build_lora_mm(layer.wk, cur);
++            ggml_tensor * v = build_lora_mm(layer.wv, cur);
++            cb(q, "gla_q_proj", il);
++            cb(k, "gla_k_proj", il);
++            cb(v, "gla_v_proj", il);
++
++            ggml_tensor * qkv = ggml_concat(ctx0, ggml_concat(ctx0, q, k, 0), v, 0); // [3HD, T]
++            qkv = ggml_reshape_3d(ctx0, qkv, 3 * HD, n_seq_tokens, n_seqs);
++            cb(qkv, "gla_qkv", il);
++
++            ggml_tensor * conv_x = build_conv_state(inp->get_recr(), mctx_cur->get_r_l(il), qkv, K, 3 * HD, il);
++            ggml_tensor * conv_out = ggml_ssm_conv(ctx0, conv_x, layer.ssm_conv1d); // [3HD, n_seq_tokens, n_seqs]
++            conv_out = ggml_add(ctx0, conv_out, ggml_reshape_3d(ctx0, layer.ssm_conv1d_b, 3 * HD, 1, 1));
++            conv_out = ggml_gelu_erf(ctx0, conv_out);
++            cb(conv_out, "gla_conv_out", il);
++
++            // split [q|k|v] -> [D, H, n_seq_tokens, n_seqs]
++            const size_t row_size = ggml_row_size(conv_out->type, 3 * HD);
++            const size_t el = ggml_element_size(conv_out);
++            ggml_tensor * qc = ggml_view_4d(ctx0, conv_out, D, H, n_seq_tokens, n_seqs,
++                    D * el, row_size, row_size * n_seq_tokens, 0);
++            ggml_tensor * kc = ggml_view_4d(ctx0, conv_out, D, H, n_seq_tokens, n_seqs,
++                    D * el, row_size, row_size * n_seq_tokens, HD * el);
++            ggml_tensor * vc = ggml_view_4d(ctx0, conv_out, D, H, n_seq_tokens, n_seqs,
++                    D * el, row_size, row_size * n_seq_tokens, 2 * HD * el);
++
++            qc = build_norm(qc, layer.attn_q_norm, nullptr, LLM_NORM_RMS, il);
++            kc = build_norm(kc, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
++            cb(qc, "gla_q_norm", il);
++            cb(kc, "gla_k_norm", il);
++
++            // per-head log-decay gate: g = -softplus(W_g x + b_g)
++            ggml_tensor * g = build_lora_mm(layer.attn_v_gate, cur); // [H, T]
++            g = ggml_add(ctx0, g, layer.attn_v_gate_b);
++            g = ggml_neg(ctx0, ggml_softplus(ctx0, g));
++            g = ggml_exp(ctx0, g); // ggml GLA expects the decay factor a = exp(g_log)
++            cb(g, "gla_gate", il);
++
++            // to 3D [D, H, n_tokens] contiguous for the GLA op (equal seqs)
++            ggml_tensor * q3 = ggml_cont_4d(ctx0, qc, D, H, n_seq_tokens, n_seqs);
++            ggml_tensor * k3 = ggml_cont_4d(ctx0, kc, D, H, n_seq_tokens, n_seqs);
++            ggml_tensor * v3 = ggml_cont_4d(ctx0, vc, D, H, n_seq_tokens, n_seqs);
++            q3 = ggml_reshape_3d(ctx0, q3, D, H, n_tokens);
++            k3 = ggml_reshape_3d(ctx0, k3, D, H, n_tokens);
++            v3 = ggml_reshape_3d(ctx0, v3, D, H, n_tokens);
++
++            g = ggml_reshape_3d(ctx0, g, 1, H, n_tokens);
++            g = ggml_repeat_4d(ctx0, g, D, H, n_tokens, 1);
++
++            ggml_tensor * state = build_rs(inp->get_recr(), mctx_cur->get_s_l(il), hp.n_embd_s(), n_seqs);
++            cb(state, "gla_state_in", il);
++
++            ggml_tensor * wkv_out = ggml_gated_linear_attn(ctx0, k3, v3, q3, g, state, 1.0f / sqrtf(float(D)));
++            cb(wkv_out, "gla_out", il);
++
++            ggml_tensor * out2d = ggml_view_1d(ctx0, wkv_out, HD * n_tokens, 0);
++            out2d = ggml_reshape_2d(ctx0, out2d, HD, n_tokens);
++
++            const auto kv_head = mctx_cur->get_head();
++            ggml_tensor * new_state = ggml_view_1d(ctx0, wkv_out, hp.n_embd_s() * n_seqs,
++                    HD * n_tokens * sizeof(float));
++            ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state,
++                    ggml_view_1d(ctx0, mctx_cur->get_s_l(il), hp.n_embd_s() * n_seqs,
++                        hp.n_embd_s() * kv_head * ggml_element_size(mctx_cur->get_s_l(il)))));
++
++            cur = build_lora_mm(layer.wo, out2d);
++            cb(cur, "gla_o_proj", il);
++        } else {
++            // ---- Full GQA attention layer ----
++            auto [Qcur, Kcur, Vcur] = build_qkv(layer, cur, n_embd_head, n_head, n_head_kv, il);
++            Qcur = build_norm(Qcur, layer.attn_q_norm, nullptr, LLM_NORM_RMS, il);
++            Kcur = build_norm(Kcur, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
++            Qcur = build_rope(Qcur, inp_pos, il);
++            Kcur = build_rope(Kcur, inp_pos, il);
++            cb(Qcur, "Qcur", il);
++            cb(Kcur, "Kcur", il);
++            cb(Vcur, "Vcur", il);
++
++            cur = build_attn(inp->get_attn(), layer.wo, nullptr,
++                    Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
++            cb(cur, "attn_out", il);
++        }
++
++        // MurBlock: h_in + (attn_out + ffn_out) * block_scale
++        ggml_tensor * dx = cur;
++        cur = ggml_add(ctx0, inpSA, dx);
++        cb(cur, "after_attn_res", il);
++
++        cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
++        cb(cur, "ffn_norm", il);
++
++        cur = build_ffn(cur,
++                layer.ffn_up,   nullptr,
++                layer.ffn_gate, nullptr,
++                layer.ffn_down, nullptr,
++                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
++        cb(cur, "ffn_out", il);
++
++        cur = ggml_add(ctx0, dx, cur);
++        if (layer.out_scale != nullptr) {
++            cur = ggml_mul(ctx0, cur, layer.out_scale);
++        }
++        cur = ggml_add(ctx0, inpSA, cur);
++        cb(cur, "l_out", il);
++    }
++
++    if (inp_out_ids) {
++        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
++    }
++
++    cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
++    cb(cur, "result_norm", -1);
++    res->t_embd = cur;
++
++    cur = build_lora_mm(model.output, cur);
++    cb(cur, "result_output", -1);
++    res->t_logits = cur;
++}
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1659,7 +1659,7 @@
+     }
+     std::atomic<size_t> next{0};
+     auto work = [&]() {
+-        uint8_t * buf = (uint8_t *) aligned_alloc(4096, 8192);
++        uint8_t * buf = (uint8_t *) memalign(4096, 8192);
+         while (true) {
+             const size_t c0 = next.fetch_add(256);
+             if (c0 >= n) break;
