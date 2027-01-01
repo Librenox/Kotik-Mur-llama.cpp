@@ -37,3 +37,7 @@ cmake -B build && cmake --build build -j
 
 - Архитектура, модели, обучение, лицензия: [Librenox/Kotik-Mur](https://github.com/Librenox/Kotik-Mur)
 - Движок и приложения: [Librenox/Yingmao](https://github.com/Librenox/Yingmao), [Librenox/Yingmao-Mobile](https://github.com/Librenox/Yingmao-Mobile)
+
+## Поддержать проект
+
+Если вам понравился проект и он оказался полезным — поставьте ⭐ звёздочку этому репозиторию. Это помогает другим найти Librenox и мотивирует развивать проект дальше.
