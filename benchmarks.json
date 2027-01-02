@@ -1,14 +1,14 @@
 [
   {
     "model": "Mur-150M f16 GGUF",
-    "device": "CPU Intel i3-12100F (6 потоков)",
+    "device": "CPU (6 потоков)",
     "tok_s": 133,
     "kind": "generate",
     "note": "наш mur-cli (llama.cpp, arch mur, Linux), промпт «Столица России —», жадная генерация; prompt eval 556 ток/с"
   },
   {
     "model": "Mur-150M Q4_K_M GGUF",
-    "device": "CPU Intel i3-12100F (6 потоков)",
+    "device": "CPU (6 потоков)",
     "tok_s": 282,
     "kind": "generate",
     "note": "тот же mur-cli, та же сборка и промпт"

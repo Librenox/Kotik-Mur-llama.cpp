@@ -47,7 +47,7 @@ cmake -B build && cmake --build build -j
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — условия и результаты замеров (CPU, наш `mur-cli`);
 - [docs/assets/speed.png](docs/assets/speed.png) — график скорости генерации GGUF (1600×700, matplotlib).
 
-Коротко (CPU Intel i3-12100F, 6 потоков, Linux): Mur-150M f16 — **133 ток/с**, Mur-150M Q4_K_M — **282 ток/с**;
+Коротко (CPU CPU, 6 потоков, Linux): Mur-150M f16 — **133 ток/с**, Mur-150M Q4_K_M — **282 ток/с**;
 плотная Mur-Mini 3M (GGUF f16, 5,6 МБ, полное внимание, ctx 2048) — **~3 100 ток/с**.
 Обучение через llama.cpp не выполняется. Устаревший `mur-1b-step26129-f16.gguf` не грузится
 (не совпала форма тензоров) — переконвертируйте актуальный чекпоинт Mur-1B.
